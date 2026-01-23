@@ -61,6 +61,10 @@ pub struct Opts {
     #[arg(short, long)]
     skip_checks: bool,
 
+    /// If building or activating a remote host, skip it
+    #[arg(short, long)]
+    skip_failures: bool,
+
     /// Build on remote host
     #[arg(long)]
     remote_build: bool,
@@ -430,6 +434,7 @@ async fn run_deploy(
     boot: bool,
     log_dir: &Option<String>,
     rollback_succeeded: bool,
+    skip_failures: bool,
 ) -> Result<(), RunDeployError> {
     let to_deploy: ToDeploy = deploy_flakes
         .iter()
@@ -593,48 +598,70 @@ async fn run_deploy(
 
     for data in data_iter() {
         let node_name: String = data.deploy_data.node_name.to_string();
-        deploy::push::build_profile(data).await.map_err(|e| {
+        let result: Result<_, _> = deploy::push::build_profile(data).await.map_err(|e| {
             RunDeployError::BuildProfile(node_name, e)
-        })?;
+        });
+        if !skip_failures {
+            result?;
+        } else {
+            match result {
+                Ok(_) => (),
+                Err(e) => warn!("Building deploy configuration failed, skipping due to --skip-failures."),
+            }
+        }
     }
 
     for data in data_iter() {
         let node_name: String = data.deploy_data.node_name.to_string();
-        deploy::push::push_profile(data).await.map_err(|e| {
+        let result: Result<_, _> = deploy::push::push_profile(data).await.map_err(|e| {
             RunDeployError::PushProfile(node_name, e)
-        })?;
+        });
+        if !skip_failures {
+            result?;
+        } else {
+            match result {
+                Ok(_) => (),
+                Err(e) => warn!("Pushing deploy configuration failed, skipping due to --skip-failures."),
+            }
+        }
     }
 
     let mut succeeded: Vec<(&deploy::DeployData, &deploy::DeployDefs)> = vec![];
 
     // Run all deployments
-    // In case of an error rollback any previoulsy made deployment.
+    // In case of an error rollback any previously made deployment.
     // Rollbacks adhere to the global seeting to auto_rollback and secondary
     // the profile's configuration
     for (_, deploy_data, deploy_defs) in &parts {
-        if let Err(e) = deploy::deploy::deploy_profile(deploy_data, deploy_defs, dry_activate, boot).await
-        {
+        if let Err(e) = deploy::deploy::deploy_profile(deploy_data, deploy_defs, dry_activate, boot).await {
             error!("{}", e);
-            if dry_activate {
-                info!("dry run, not rolling back");
-            }
-            if rollback_succeeded && cmd_overrides.auto_rollback.unwrap_or(true) {
-                info!("Revoking previous deploys");
-                // revoking all previous deploys
-                // (adheres to profile configuration if not set explicitely by
-                //  the command line)
-                for (deploy_data, deploy_defs) in &succeeded {
-                    if deploy_data.merged_settings.auto_rollback.unwrap_or(true) {
-                        deploy::deploy::revoke(*deploy_data, *deploy_defs).await.map_err(|e| {
-                            RunDeployError::RevokeProfile(deploy_data.node_name.to_string(), e)
-                        })?;
-                    }
+            if skip_failures {
+                warn!("Deploy configuration '{0}' failed. Error: {e}\nContinuing with remaining deploy nodes due to --skip-failures.",
+                    deploy_data.node_name);
+                continue
+            } else {
+                if dry_activate {
+                    info!("dry run, not rolling back");
                 }
-                return Err(RunDeployError::Rollback(deploy_data.node_name.to_string()));
+                // rollback all nodes right now
+                if rollback_succeeded && cmd_overrides.auto_rollback.unwrap_or(true) {
+                    info!("Revoking previous deploys");
+                    // revoking all previous deploys
+                    // (adheres to profile configuration if not set explicitely by
+                    //  the command line)
+                    for (deploy_data, deploy_defs) in &succeeded {
+                        if deploy_data.merged_settings.auto_rollback.unwrap_or(true) {
+                            deploy::deploy::revoke(*deploy_data, *deploy_defs).await.map_err(|e| {
+                                RunDeployError::RevokeProfile(deploy_data.node_name.to_string(), e)
+                            })?;
+                        }
+                    }
+                    return Err(RunDeployError::Rollback(deploy_data.node_name.to_string()));
+                }
+                return Err(RunDeployError::DeployProfile(deploy_data.node_name.to_string(), e))
             }
-            return Err(RunDeployError::DeployProfile(deploy_data.node_name.to_string(), e))
         }
-        succeeded.push((deploy_data, deploy_defs))
+        succeeded.push((deploy_data, deploy_defs));
     }
 
     Ok(())
@@ -749,6 +776,7 @@ pub async fn run(args: Option<&ArgMatches>) -> Result<(), RunError> {
         opts.boot,
         &opts.log_dir,
         opts.rollback_succeeded.unwrap_or(true),
+        opts.skip_failures,
     )
     .await?;
 
