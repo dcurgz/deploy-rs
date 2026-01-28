@@ -68,6 +68,11 @@ pub struct Opts {
     #[arg(short, long)]
     skip_checks: bool,
 
+    /// Skip hosts that are detected to be offline 
+    #[arg(short, long)]
+        opts.skip_offline,
+    skip_offline: bool,
+
     /// Build on remote host
     #[arg(long)]
     remote_build: bool,
@@ -439,6 +444,7 @@ async fn run_deploy(
     interactive: bool,
     cmd_overrides: &deploy::CmdOverrides,
     keep_result: bool,
+    skip_offline: bool,
     result_path: Option<&str>,
     extra_build_args: &[String],
     debug_logs: bool,
@@ -569,6 +575,25 @@ async fn run_deploy(
 
         let mut deploy_defs = deploy_data.defs()?;
 
+        if skip_offline {
+            let ssh_command_status = Command::new("ssh")
+                .arg("-q")
+                .arg("-o ConnectTimeout=5")
+                .arg(format!("ssh://{}@{}", deploy_defs.ssh_user, deploy_data.node.node_settings.hostname))
+                .arg("exit")
+                .stdout(Stdio::null())
+                .status()
+                .await
+                .unwrap();
+            match ssh_command_status.code() {
+                Some(0) => (),
+                _ => {
+                    warn!("Host {} is offline, skipping due to --skip-offline", deploy_data.node_name);
+                    continue;
+                }
+            }
+        }
+
         if deploy_data
             .merged_settings
             .interactive_sudo
@@ -577,7 +602,10 @@ async fn run_deploy(
             warn!(
                 "Interactive sudo is enabled! Using a sudo password is less secure than correctly configured SSH keys.\nPlease use keys in production environments."
             );
+        }
 
+        if deploy_data.merged_settings.interactive_sudo.unwrap_or(false) {
+            warn!("Interactive sudo is enabled! Using a sudo password is less secure than correctly configured SSH keys.\nPlease use keys in production environments.");
             if deploy_data.merged_settings.sudo.is_some() {
                 warn!(
                     "Custom sudo commands should be configured to accept password input from stdin when using the 'interactive sudo' option. Deployment may fail if the custom command ignores stdin."
@@ -943,6 +971,7 @@ pub async fn run(args: Option<&ArgMatches>) -> Result<(), RunError> {
         opts.interactive,
         &cmd_overrides,
         opts.keep_result,
+        opts.skip_offline,
         result_path,
         &opts.extra_build_args,
         opts.debug_logs,
